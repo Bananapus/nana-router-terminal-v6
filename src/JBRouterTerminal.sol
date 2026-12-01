@@ -2450,44 +2450,46 @@ contract JBRouterTerminal is
         // Track whether the oracle hook provided a TWAP so we know whether to fall back to spot.
         bool usedTwap;
 
-        // If the pool has a hook, check ERC-165 for `IGeomeanOracle` and fail closed on any revert so a caller cannot
-        // gas-starve an oracle hook into falling back to manipulable spot price.
-        if (address(key.hooks) != address(0)) {
-            if (IERC165(address(key.hooks)).supportsInterface(type(IGeomeanOracle).interfaceId)) {
-                IGeomeanOracle oracle = IGeomeanOracle(address(key.hooks));
+        // If the pool uses the router's configured V4 oracle hook (`univ4Hook`), query its TWAP directly and fail
+        // closed on any revert so a caller cannot gas-starve the oracle into falling back to manipulable spot price.
+        // Checking
+        // against `univ4Hook` instead of calling ERC-165 also preserves compatibility with hooks deployed before
+        // `supportsInterface` was added.
+        address configuredHook = univ4Hook;
+        if (configuredHook != address(0) && address(key.hooks) == configuredHook) {
+            IGeomeanOracle oracle = IGeomeanOracle(configuredHook);
 
-                // Prefer the full router window, or the retained best-effort window when the hook deterministically
-                // reports partial coverage. Zero coverage means no history exists yet.
-                uint32 oldestSecondsAgo = oracle.observationCoverageOf({key: key});
-                if (oldestSecondsAgo > 0) {
-                    uint32 quoteWindow = oldestSecondsAgo < _TWAP_WINDOW ? oldestSecondsAgo : _TWAP_WINDOW;
+            // Prefer the full router window, or the retained best-effort window when the hook deterministically
+            // reports partial coverage. Zero coverage means no history exists yet.
+            uint32 oldestSecondsAgo = oracle.observationCoverageOf({key: key});
+            if (oldestSecondsAgo > 0) {
+                uint32 quoteWindow = oldestSecondsAgo < _TWAP_WINDOW ? oldestSecondsAgo : _TWAP_WINDOW;
 
-                    // Build the two-element lookback array: [quoteWindow seconds ago, current block time].
-                    uint32[] memory secondsAgos = new uint32[](2);
-                    secondsAgos[0] = quoteWindow;
-                    secondsAgos[1] = 0;
+                // Build the two-element lookback array: [quoteWindow seconds ago, current block time].
+                uint32[] memory secondsAgos = new uint32[](2);
+                secondsAgos[0] = quoteWindow;
+                secondsAgos[1] = 0;
 
-                    // Ask the hook for cumulative tick data over the retained window. Propagate any revert so a caller
-                    // cannot gas-starve the oracle into falling back to manipulable spot price.
-                    (int56[] memory tickCumulatives,) = oracle.observe({key: key, secondsAgos: secondsAgos});
+                // Ask the hook for cumulative tick data over the retained window. Propagate any revert so a caller
+                // cannot gas-starve the oracle into falling back to manipulable spot price.
+                (int56[] memory tickCumulatives,) = oracle.observe({key: key, secondsAgos: secondsAgos});
 
-                    // Guard against broken oracle hooks returning fewer elements than requested.
-                    if (tickCumulatives.length < 2) {
-                        revert JBRouterTerminal_ManipulationResistantQuoteRequired({poolId: id});
-                    }
-
-                    // Derive the arithmetic mean tick: (cumulative_now - cumulative_start) / elapsed_seconds.
-                    int56 tickDelta = tickCumulatives[1] - tickCumulatives[0];
-                    // quoteWindow is bounded by `_TWAP_WINDOW`, a small protocol constant.
-                    // forge-lint: disable-next-line(unsafe-typecast)
-                    int56 period = int56(int32(quoteWindow));
-                    // Cumulative values come from Uniswap observations, whose average tick is int24-bounded.
-                    // forge-lint: disable-next-line(unsafe-typecast)
-                    tick = int24(tickDelta / period);
-                    // Round towards negative infinity for negative ticks (Uniswap convention).
-                    if (tickDelta < 0 && (tickDelta % period != 0)) tick--;
-                    usedTwap = true;
+                // Guard against broken oracle hooks returning fewer elements than requested.
+                if (tickCumulatives.length < 2) {
+                    revert JBRouterTerminal_ManipulationResistantQuoteRequired({poolId: id});
                 }
+
+                // Derive the arithmetic mean tick: (cumulative_now - cumulative_start) / elapsed_seconds.
+                int56 tickDelta = tickCumulatives[1] - tickCumulatives[0];
+                // quoteWindow is bounded by `_TWAP_WINDOW`, a small protocol constant.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                int56 period = int56(int32(quoteWindow));
+                // Cumulative values come from Uniswap observations, whose average tick is int24-bounded.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                tick = int24(tickDelta / period);
+                // Round towards negative infinity for negative ticks (Uniswap convention).
+                if (tickDelta < 0 && (tickDelta % period != 0)) tick--;
+                usedTwap = true;
             }
         }
 
