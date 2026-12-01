@@ -592,9 +592,8 @@ contract JBRouterTerminal is
     // ------------------------- external views -------------------------- //
     //*********************************************************************//
 
-    /// @notice Returns a best-effort accounting context for any token the router can route.
-    /// @dev This surface is still synthetic for routing discovery, but it probes ERC-20 decimals when available and
-    /// falls back to 18 if a token omits or breaks `decimals()`.
+    /// @notice Returns an accounting context for any token the router can route.
+    /// @dev Fails closed if an ERC-20 token reverts on `decimals()` so gas starvation cannot mis-scale token decimals.
     /// @param token The address of the token to get accounting context for.
     function accountingContextForTokenOf(
         uint256,
@@ -605,15 +604,7 @@ contract JBRouterTerminal is
         override
         returns (JBAccountingContext memory)
     {
-        uint8 decimals = 18;
-
-        if (token != JBConstants.NATIVE_TOKEN) {
-            try IJBToken(token).decimals() returns (uint8 resolvedDecimals) {
-                decimals = resolvedDecimals;
-            } catch {
-                // Non-standard ERC-20s that omit or break `decimals()` remain discoverable with a synthetic fallback.
-            }
-        }
+        uint8 decimals = token == JBConstants.NATIVE_TOKEN ? 18 : IJBToken(token).decimals();
 
         // forge-lint: disable-next-line(unsafe-typecast)
         return JBAccountingContext({token: token, decimals: decimals, currency: uint32(uint160(token))});
@@ -835,13 +826,29 @@ contract JBRouterTerminal is
     /// @param fallback_ The default address to use when no original payer is available.
     /// @return The original payer, or `fallback_` if none is available.
     function _resolveOriginalPayer(address fallback_) internal view returns (address) {
-        // Only attempt the call if msg.sender is a contract (EOAs have no code and would revert).
-        if (msg.sender.code.length > 0) {
-            try IJBPayerTracker(msg.sender).originalPayer() returns (address payer) {
-                if (payer != address(0)) return payer;
-            } catch {}
+        // Only attempt the call if msg.sender has code (EOAs without delegation have no code).
+        address sender = msg.sender;
+        if (sender.code.length == 0) return fallback_;
+
+        // Probe via bounded staticcall so EIP-7702 delegated EOAs with empty fallbacks or non-32-byte/dirty-word
+        // returns do not revert ABI decoding.
+        bytes4 selector = IJBPayerTracker.originalPayer.selector;
+        bool ok;
+        uint256 returnSize;
+        uint256 raw;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            ok := staticcall(gas(), sender, 0x00, 0x04, 0x00, 0x20)
+            returnSize := returndatasize()
+            raw := mload(0x00)
         }
-        return fallback_;
+
+        if (!ok || returnSize != 32 || raw >> 160 != 0) return fallback_;
+
+        // Safe: upper 12 bytes were verified zero above.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        address payer = address(uint160(raw));
+        return payer == address(0) ? fallback_ : payer;
     }
 
     /// @notice Route a payment using the destination token that yields the highest previewed beneficiary output.
@@ -865,9 +872,8 @@ contract JBRouterTerminal is
         internal
         returns (IJBTerminal destTerminal, address tokenOut, uint256 amountOut)
     {
-        // Read the destination project's terminal list in best-effort mode so a bad directory read degrades into
-        // "no terminals" instead of bricking pay-route selection.
-        IJBTerminal[] memory terminals = _terminalsOf({projectId: destProjectId, shouldIgnoreFailure: true});
+        // Read the destination project's terminal list directly (fail closed so gas starvation cannot skip scoring).
+        IJBTerminal[] memory terminals = DIRECTORY.terminalsOf(destProjectId);
 
         // Fall back to ordinary routing when the destination project exposes no direct terminals to score.
         if (terminals.length == 0) {
@@ -1091,13 +1097,8 @@ contract JBRouterTerminal is
     /// @param token The token that terminal should accept.
     /// @return terminal The usable primary terminal, or address(0) if none is usable.
     function _usablePrimaryTerminalOf(uint256 projectId, address token) internal view returns (IJBTerminal terminal) {
-        // Primary-terminal discovery can call into every registered destination terminal. Treat a broken terminal in
-        // that list as "no usable terminal" for this candidate so one bad terminal cannot DoS route discovery.
-        try DIRECTORY.primaryTerminalOf({projectId: projectId, token: token}) returns (IJBTerminal resolvedTerminal) {
-            terminal = resolvedTerminal;
-        } catch {
-            return IJBTerminal(address(0));
-        }
+        // Fail closed on directory lookup so gas starvation cannot misclassify a primary terminal as absent.
+        terminal = DIRECTORY.primaryTerminalOf({projectId: projectId, token: token});
 
         // Drop terminals that would route straight back into the router (circular).
         if (
@@ -1938,33 +1939,6 @@ contract JBRouterTerminal is
         return TOKENS.projectIdOf(IJBToken(token));
     }
 
-    /// @notice Read a project's terminal list from the directory.
-    /// @param projectId The project to read terminals for.
-    /// @param shouldIgnoreFailure Whether a reverting directory call should degrade into an empty list.
-    /// @return terminals The project's terminal list, or an empty list if `shouldIgnoreFailure` is true and the call
-    /// failed.
-    function _terminalsOf(
-        uint256 projectId,
-        bool shouldIgnoreFailure
-    )
-        internal
-        view
-        returns (IJBTerminal[] memory terminals)
-    {
-        // Use the direct directory view when failures should surface to the caller.
-        if (!shouldIgnoreFailure) return DIRECTORY.terminalsOf(projectId);
-
-        // Fall back to a low-level staticcall so no-code or reverting directories degrade into an empty list.
-        (bool success, bytes memory data) =
-            address(DIRECTORY).staticcall(abi.encodeCall(IJBDirectory.terminalsOf, (projectId)));
-
-        // Return the default empty array when the best-effort lookup failed or returned no payload.
-        if (!success || data.length == 0) return terminals;
-
-        // Decode and return the terminal list when the best-effort lookup succeeded.
-        return abi.decode(data, (IJBTerminal[]));
-    }
-
     /// @notice Find the highest liquidity across all V3 fee tiers and V4 pools for a token pair.
     /// @param tokenA One token in the pair.
     /// @param tokenB The other token in the pair.
@@ -2208,13 +2182,11 @@ contract JBRouterTerminal is
     {
         CashOutPathCandidates memory candidates;
 
-        // Read the source project's terminals in strict mode because cashout-path discovery should revert on
-        // directory failure instead of silently changing recursion behavior.
-        IJBTerminal[] memory terminals = _terminalsOf({projectId: sourceProjectId, shouldIgnoreFailure: false});
+        // Read the source project's terminals directly so directory failures propagate instead of altering recursion.
+        IJBTerminal[] memory terminals = DIRECTORY.terminalsOf(sourceProjectId);
 
         for (uint256 i; i < terminals.length;) {
-            // External calls to codeless entries return empty data and can fail in the caller's decode frame, outside
-            // try/catch. Skip them before probing terminal capabilities.
+            // Skip codeless terminal entries deterministically before probing terminal capabilities.
             if (address(terminals[i]).code.length == 0) {
                 unchecked {
                     ++i;
@@ -2222,17 +2194,8 @@ contract JBRouterTerminal is
                 continue;
             }
 
-            // Check if this terminal supports the IJBCashOutTerminal interface.
-            try IERC165(address(terminals[i])).supportsInterface(type(IJBCashOutTerminal).interfaceId) returns (
-                bool supported
-            ) {
-                if (!supported) {
-                    unchecked {
-                        ++i;
-                    }
-                    continue;
-                }
-            } catch {
+            // Check if this terminal supports the IJBCashOutTerminal interface (fail closed on revert/OOG).
+            if (!IERC165(address(terminals[i])).supportsInterface(type(IJBCashOutTerminal).interfaceId)) {
                 unchecked {
                     ++i;
                 }
@@ -2240,15 +2203,7 @@ contract JBRouterTerminal is
             }
 
             IJBCashOutTerminal terminal = IJBCashOutTerminal(address(terminals[i]));
-            JBAccountingContext[] memory contexts;
-            try terminals[i].accountingContextsOf(sourceProjectId) returns (JBAccountingContext[] memory ctx) {
-                contexts = ctx;
-            } catch {
-                unchecked {
-                    ++i;
-                }
-                continue;
-            }
+            JBAccountingContext[] memory contexts = terminals[i].accountingContextsOf(sourceProjectId);
 
             for (uint256 j; j < contexts.length;) {
                 address contextToken = contexts[j].token;
@@ -2495,48 +2450,46 @@ contract JBRouterTerminal is
         // Track whether the oracle hook provided a TWAP so we know whether to fall back to spot.
         bool usedTwap;
 
-        // If the pool has a hook, try querying it as a geomean oracle (e.g., JBUniswapV4Hook implements this).
-        if (address(key.hooks) != address(0)) {
-            IGeomeanOracle oracle = IGeomeanOracle(address(key.hooks));
-            uint32 quoteWindow = _TWAP_WINDOW;
-            bool shouldObserve = true;
+        // If the pool uses the router's configured V4 oracle hook (`univ4Hook`), query its TWAP directly and fail
+        // closed on any revert so a caller cannot gas-starve the oracle into falling back to manipulable spot price.
+        // Checking
+        // against `univ4Hook` instead of calling ERC-165 also preserves compatibility with hooks deployed before
+        // `supportsInterface` was added.
+        address configuredHook = univ4Hook;
+        if (configuredHook != address(0) && address(key.hooks) == configuredHook) {
+            IGeomeanOracle oracle = IGeomeanOracle(configuredHook);
 
-            // Prefer the full router window, but use the retained best-effort window when the hook reports partial
-            // coverage. Hooks that do not expose this newer interface keep the previous observe-only behavior.
-            try oracle.observationCoverageOf({key: key}) returns (uint32 oldestSecondsAgo) {
-                if (oldestSecondsAgo == 0) {
-                    shouldObserve = false;
-                } else if (oldestSecondsAgo < quoteWindow) {
-                    quoteWindow = oldestSecondsAgo;
-                }
-            } catch {}
+            // Prefer the full router window, or the retained best-effort window when the hook deterministically
+            // reports partial coverage. Zero coverage means no history exists yet.
+            uint32 oldestSecondsAgo = oracle.observationCoverageOf({key: key});
+            if (oldestSecondsAgo > 0) {
+                uint32 quoteWindow = oldestSecondsAgo < _TWAP_WINDOW ? oldestSecondsAgo : _TWAP_WINDOW;
 
-            if (shouldObserve) {
                 // Build the two-element lookback array: [quoteWindow seconds ago, current block time].
                 uint32[] memory secondsAgos = new uint32[](2);
                 secondsAgos[0] = quoteWindow;
                 secondsAgos[1] = 0;
 
-                // Ask the hook for cumulative tick data over the retained window. Silently catch if unsupported.
-                try oracle.observe({key: key, secondsAgos: secondsAgos}) returns (
-                    int56[] memory tickCumulatives, uint160[] memory
-                ) {
-                    // Guard against malicious/broken hooks returning fewer elements than requested.
-                    // An OOB access in the try-success block panics and is NOT caught by catch{}.
-                    if (tickCumulatives.length >= 2) {
-                        // Derive the arithmetic mean tick: (cumulative_now - cumulative_start) / elapsed_seconds.
-                        int56 tickDelta = tickCumulatives[1] - tickCumulatives[0];
-                        // quoteWindow is bounded by `_TWAP_WINDOW`, a small protocol constant.
-                        // forge-lint: disable-next-line(unsafe-typecast)
-                        int56 period = int56(int32(quoteWindow));
-                        // Cumulative values come from Uniswap observations, whose average tick is int24-bounded.
-                        // forge-lint: disable-next-line(unsafe-typecast)
-                        tick = int24(tickDelta / period);
-                        // Round towards negative infinity for negative ticks (Uniswap convention).
-                        if (tickDelta < 0 && (tickDelta % period != 0)) tick--;
-                        usedTwap = true;
-                    }
-                } catch {}
+                // Ask the hook for cumulative tick data over the retained window. Propagate any revert so a caller
+                // cannot gas-starve the oracle into falling back to manipulable spot price.
+                (int56[] memory tickCumulatives,) = oracle.observe({key: key, secondsAgos: secondsAgos});
+
+                // Guard against broken oracle hooks returning fewer elements than requested.
+                if (tickCumulatives.length < 2) {
+                    revert JBRouterTerminal_ManipulationResistantQuoteRequired({poolId: id});
+                }
+
+                // Derive the arithmetic mean tick: (cumulative_now - cumulative_start) / elapsed_seconds.
+                int56 tickDelta = tickCumulatives[1] - tickCumulatives[0];
+                // quoteWindow is bounded by `_TWAP_WINDOW`, a small protocol constant.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                int56 period = int56(int32(quoteWindow));
+                // Cumulative values come from Uniswap observations, whose average tick is int24-bounded.
+                // forge-lint: disable-next-line(unsafe-typecast)
+                tick = int24(tickDelta / period);
+                // Round towards negative infinity for negative ticks (Uniswap convention).
+                if (tickDelta < 0 && (tickDelta % period != 0)) tick--;
+                usedTwap = true;
             }
         }
 

@@ -79,13 +79,10 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
                 continue;
             }
 
-            // Wrap in try/catch so a single reverting terminal does not DoS the entire route enumeration.
-            try terminals[i].accountingContextsOf(projectId) returns (JBAccountingContext[] memory ctx) {
-                allContexts[i] = ctx;
-                totalContexts += ctx.length;
-            } catch {
-                // Skip terminals that revert — allContexts[i] remains an empty array.
-            }
+            // Fail closed on terminal accounting-context reads so gas starvation cannot hide a candidate token.
+            JBAccountingContext[] memory ctx = terminals[i].accountingContextsOf(projectId);
+            allContexts[i] = ctx;
+            totalContexts += ctx.length;
             unchecked {
                 ++i;
             }
@@ -125,10 +122,7 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
                 }
 
                 // Skip tokens that no longer resolve to a primary terminal for this project.
-                if (
-                    address(_safePrimaryTerminalOf({directory: directory, projectId: projectId, token: candidateToken}))
-                        == address(0)
-                ) {
+                if (address(directory.primaryTerminalOf({projectId: projectId, token: candidateToken})) == address(0)) {
                     unchecked {
                         ++j;
                     }
@@ -187,18 +181,9 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
                 continue;
             }
 
-            // Read each terminal's accepted accounting contexts so the scorer can inspect every candidate token.
-            // Wrap in try/catch so a single reverting terminal does not DoS the entire route discovery.
-            JBAccountingContext[] memory contexts;
-            try terminals[i].accountingContextsOf(projectId) returns (JBAccountingContext[] memory ctx) {
-                contexts = ctx;
-            } catch {
-                // Skip terminals that revert.
-                unchecked {
-                    ++i;
-                }
-                continue;
-            }
+            // Read each terminal's accepted accounting contexts directly (fail closed so gas starvation cannot skip
+            // candidates).
+            JBAccountingContext[] memory contexts = terminals[i].accountingContextsOf(projectId);
 
             for (uint256 j; j < contexts.length;) {
                 // Pull the candidate token out of the accounting context being inspected.
@@ -713,7 +698,7 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
             tokenOut = abi.decode(routeData, (address));
 
             // Resolve the primary terminal for the requested destination token.
-            destTerminal = _safePrimaryTerminalOf({directory: directory, projectId: projectId, token: tokenOut});
+            destTerminal = directory.primaryTerminalOf({projectId: projectId, token: tokenOut});
 
             // Reject missing or circular terminals so execution cannot preview an impossible route.
             if (
@@ -727,7 +712,7 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
 
         // Next prefer a direct-acceptance route for the input token whenever the project already has a non-circular
         // terminal.
-        destTerminal = _safePrimaryTerminalOf({directory: directory, projectId: projectId, token: tokenIn});
+        destTerminal = directory.primaryTerminalOf({projectId: projectId, token: tokenIn});
         if (
             address(destTerminal) != address(0)
                 && !_isCircularTerminal({router: router, projectId: projectId, terminal: destTerminal})
@@ -738,7 +723,7 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
         // Then try the native-token and wrapped-native-token equivalent form before falling back to pool discovery.
         if (tokenIn == JBConstants.NATIVE_TOKEN || tokenIn == wrappedNativeToken) {
             tokenOut = tokenIn == JBConstants.NATIVE_TOKEN ? wrappedNativeToken : JBConstants.NATIVE_TOKEN;
-            destTerminal = _safePrimaryTerminalOf({directory: directory, projectId: projectId, token: tokenOut});
+            destTerminal = directory.primaryTerminalOf({projectId: projectId, token: tokenOut});
             if (
                 address(destTerminal) != address(0)
                     && !_isCircularTerminal({router: router, projectId: projectId, terminal: destTerminal})
@@ -759,52 +744,6 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
         ) {
             revert JBRouterTerminal_NoRouteFound({projectId: projectId, tokenIn: tokenIn});
         }
-    }
-
-    /// @notice Best-effort primary-terminal lookup that degrades to address(0) if directory lookup reverts.
-    /// @param directory The directory storing project terminal relationships.
-    /// @param projectId The project whose primary terminal should be resolved.
-    /// @param token The token the primary terminal should accept.
-    /// @return terminal The primary terminal, or address(0) if lookup failed.
-    function _safePrimaryTerminalOf(
-        IJBDirectory directory,
-        uint256 projectId,
-        address token
-    )
-        internal
-        view
-        returns (IJBTerminal terminal)
-    {
-        // A directory primary lookup can inspect every registered terminal. If one of those probes reverts, treat the
-        // candidate as unavailable instead of letting one broken terminal brick route discovery.
-        try directory.primaryTerminalOf({projectId: projectId, token: token}) returns (IJBTerminal resolvedTerminal) {
-            terminal = resolvedTerminal;
-        } catch {
-            terminal = IJBTerminal(address(0));
-        }
-    }
-
-    /// @notice Best-effort terminal lookup that degrades to an empty list if the directory call reverts.
-    /// @param directory The directory storing project terminal relationships.
-    /// @param projectId The project to look up terminals for.
-    /// @return terminals The terminal list, or an empty list if the directory call failed.
-    function _safeTerminalsOf(
-        IJBDirectory directory,
-        uint256 projectId
-    )
-        internal
-        view
-        returns (IJBTerminal[] memory terminals)
-    {
-        // Read the terminal list through a low-level staticcall so directory failures degrade into "no terminals."
-        (bool success, bytes memory data) =
-            address(directory).staticcall(abi.encodeCall(IJBDirectory.terminalsOf, (projectId)));
-
-        // Surface an empty list when the directory reverted or returned no data.
-        if (!success || data.length == 0) return terminals;
-
-        // Decode the returned terminal array on successful responses.
-        return abi.decode(data, (IJBTerminal[]));
     }
 
     /// @notice Choose the stronger preview outcome using beneficiary tokens first and reserved tokens as a tie-break.
@@ -857,7 +796,7 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
         returns (IJBTerminal candidateTerminal)
     {
         // Resolve the primary terminal for the candidate token so fallback discovery agrees with preview/execution.
-        candidateTerminal = _safePrimaryTerminalOf({directory: directory, projectId: projectId, token: candidateToken});
+        candidateTerminal = directory.primaryTerminalOf({projectId: projectId, token: candidateToken});
 
         // Drop candidates whose primary terminal disappeared or would route straight back into the router.
         if (
@@ -923,7 +862,7 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
             tokenOut = abi.decode(routeData, (address));
 
             // Resolve the primary terminal for the requested token-out candidate.
-            destTerminal = _safePrimaryTerminalOf({directory: directory, projectId: projectId, token: tokenOut});
+            destTerminal = directory.primaryTerminalOf({projectId: projectId, token: tokenOut});
             if (
                 address(destTerminal) == address(0)
                     || _isCircularTerminal({router: router, projectId: projectId, terminal: destTerminal})
@@ -945,8 +884,8 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
             });
         }
 
-        // Read the project's terminals without allowing a reverting directory call to brick preview.
-        IJBTerminal[] memory terminals = _safeTerminalsOf({directory: directory, projectId: projectId});
+        // Read the project's terminals directly (fail closed so gas starvation cannot skip candidate scoring).
+        IJBTerminal[] memory terminals = directory.terminalsOf(projectId);
 
         // Compact the project's accepted tokens down to the unique candidates worth scoring.
         (address[] memory candidateTokens, uint256 candidateCount) =
@@ -958,15 +897,16 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
         for (uint256 i; i < candidateCount; i++) {
             // Resolve the current candidate token back into the terminal that would receive it.
             IJBTerminal candidateTerminal =
-                _safePrimaryTerminalOf({directory: directory, projectId: projectId, token: candidateTokens[i]});
+                directory.primaryTerminalOf({projectId: projectId, token: candidateTokens[i]});
 
-            // Skip candidates whose primary-terminal lookup failed.
+            // Skip candidates with no primary terminal configured.
             if (address(candidateTerminal) == address(0)) continue;
 
             // Skip candidates that would obviously bounce straight back into the router.
             if (_isCircularTerminal({router: router, projectId: projectId, terminal: candidateTerminal})) continue;
 
-            // Isolate each candidate preview so one broken route does not brick the whole search.
+            // Isolate each candidate preview so one unroutable candidate does not brick the whole search, while
+            // propagating empty reverts (including out-of-gas) so a caller cannot gas-starve a better candidate.
             try self.previewPayRouteForCandidate({
                 router: router,
                 wrappedNativeToken: wrappedNativeToken,
@@ -1004,7 +944,11 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
                     foundRoute = true;
                 }
             } catch {
-                // Ignore broken candidates so the search can continue scoring the remaining options.
+                // Propagate empty reverts (including out-of-gas) so gas starvation cannot skip a superior candidate.
+                assembly ("memory-safe") {
+                    if iszero(returndatasize()) { revert(0, 0) }
+                }
+                // Ignore typed candidate reverts (e.g. no pool, no liquidity, paused pay) and continue scoring.
                 continue;
             }
         }
@@ -1024,8 +968,8 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
         }
 
         // No candidate token could be scored — fall back to the router's generic route resolution.
-        // Uses an external self-call (`self.previewFallbackRoute`) so Solidity's try/catch can isolate
-        // reverts from broken terminals or price feeds without bricking the entire best-route preview.
+        // Uses an external self-call (`self.previewFallbackRoute`) so typed reverts return zero values while empty
+        // reverts (including out-of-gas) propagate.
         try self.previewFallbackRoute({
             routePreviewer: router,
             wrappedNativeToken: wrappedNativeToken,
@@ -1051,7 +995,11 @@ contract JBPayRouteResolver is IJBPayRouteResolver {
             reservedTokenCount = fallbackReservedTokenCount;
             hookSpecifications = fallbackHookSpecifications;
         } catch {
-            // If the fallback also fails, return default zero values — the caller gets "no route found".
+            // Propagate empty reverts (including out-of-gas) instead of silently returning zero values.
+            assembly ("memory-safe") {
+                if iszero(returndatasize()) { revert(0, 0) }
+            }
+            // If the fallback reverted with a typed reason, return default zero values so the caller gets no route.
         }
     }
 

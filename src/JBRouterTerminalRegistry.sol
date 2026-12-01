@@ -356,17 +356,27 @@ contract JBRouterTerminalRegistry is IJBRouterTerminalRegistry, JBPermissioned, 
         // EOAs and contracts without code can't implement IJBPayerTracker — record them directly.
         if (sender.code.length == 0) return sender;
 
-        // Probe the caller for IJBPayerTracker.originalPayer() via staticcall so a reverting or
-        // non-conformant caller does not bubble up — fall back to the resolved sender on failure.
-        (bool ok, bytes memory data) = sender.staticcall(abi.encodeWithSelector(IJBPayerTracker.originalPayer.selector));
+        // Probe the caller for IJBPayerTracker.originalPayer() via bounded staticcall so a reverting, empty-fallback
+        // (e.g. EIP-7702), or non-conformant caller does not bubble up or force unbounded returndata copies.
+        bytes4 selector = IJBPayerTracker.originalPayer.selector;
+        bool ok;
+        uint256 returnSize;
+        uint256 raw;
+        assembly ("memory-safe") {
+            mstore(0x00, selector)
+            ok := staticcall(gas(), sender, 0x00, 0x04, 0x00, 0x20)
+            returnSize := returndatasize()
+            raw := mload(0x00)
+        }
 
-        // Caller doesn't implement the interface (revert) or returned a truncated payload — treat
-        // it as a direct payment from the caller itself.
-        if (!ok || data.length < 32) return sender;
+        // Caller doesn't implement the interface, returned a non-32-byte payload, or returned a word with dirty upper
+        // 12 bytes — treat it as a direct payment from the caller itself.
+        if (!ok || returnSize != 32 || raw >> 160 != 0) return sender;
 
-        // Decode the upstream payer the caller advertised. A zero value means "no upstream tracked",
-        // which only happens when the caller is itself receiving a direct call — record the caller.
-        address upstream = abi.decode(data, (address));
+        // A zero value means "no upstream tracked", which only happens when the caller is itself receiving a direct
+        // call — record the caller. Safe: upper 12 bytes were verified zero above.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        address upstream = address(uint160(raw));
         return upstream == address(0) ? sender : upstream;
     }
 
